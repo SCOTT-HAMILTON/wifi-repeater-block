@@ -1,21 +1,20 @@
-# Build stage
-FROM balenalib/%%BALENA_MACHINE_NAME%%-node:12-build as builder
-
-WORKDIR /usr/src
-
-RUN install_packages python3
-RUN npm install blinking
-
-# Run stage
 FROM balenalib/%%BALENA_MACHINE_NAME%%-node:12-run
 ENV DBUS_SYSTEM_BUS_ADDRESS=unix:path=/host/run/dbus/system_bus_socket
 
 RUN install_packages dbus python3 make g++
 
 WORKDIR /usr/src
-COPY . .
-COPY --from=builder /usr/src .
 
-RUN npm install && npm run build
+# "npm ci" installs the exact versions from package-lock.json. Do not replace it
+# with "npm install" or overwrite the lockfile: recent releases of transitive
+# dependencies (e.g. sax) no longer run on Node 12.
+COPY package.json package-lock.json ./
+RUN npm ci
+
+COPY . .
+RUN npm run build
+
+# Fail the build, not the device, if a dependency can't be loaded
+RUN node -e "require('xml2js'); require('blinking')"
 
 CMD [ "node", "/usr/src/build/index.js" ]
