@@ -53,6 +53,12 @@ export const createAccessPoint = async (device: WirelessNetwork): Promise<any> =
       ['802-11-wireless-security', [
         ['key-mgmt', ['s', 'wpa-psk']],
         ['psk', ['s', device.password]],
+        // Force WPA2-PSK/CCMP. If WPA1 is offered too, the Raspberry Pi driver
+        // (brcmfmac) configures WPA1 only and silently ignores WPA2 (RSN).
+        ['proto', ['as', ['rsn']]],
+        ['pairwise', ['as', ['ccmp']]],
+        ['group', ['as', ['ccmp']]],
+        ['pmf', ['i', 1]], // 1 = disable (802.11w)
       ]],
       ['ipv4', [
         ['method', ['s', 'shared']],
@@ -63,6 +69,7 @@ export const createAccessPoint = async (device: WirelessNetwork): Promise<any> =
     ];
 
     const dbusPath = await getPathByIface(device.iface);
+    await deleteWifiConnections(device.ssid, 'ap');
     const connection = await addConnection(connectionParams);
     const result = await activateConnection(connection, dbusPath);
     return result
@@ -95,6 +102,7 @@ export const connectToWifi = async (network: WirelessNetwork): Promise<any> => {
     ];
 
     let device = await getPathByIface(network.iface);
+    await deleteWifiConnections(network.ssid, 'infrastructure');
     let connection = await addConnection(connectionParams);
     let result = await activateConnection(connection, device);
     return result
@@ -184,6 +192,49 @@ export const addConnection = async (params: BodyEntry[]): Promise<any> => {
     signature: 'a{sa{sv}}',
     body: [params]
   });
+};
+
+export const listConnections = async (): Promise<string[]> => {
+  return await dbusInvoker({
+    destination: nm,
+    path: '/org/freedesktop/NetworkManager/Settings',
+    interface: 'org.freedesktop.NetworkManager.Settings',
+    member: 'ListConnections'
+  });
+};
+
+// Reads one value from a GetSettings reply (a{sa{sv}}), which dbus-native
+// returns as nested [key, value] arrays, with variants as [signature, [value]]
+const getSetting = (settings: any[], group: string, key: string): any => {
+  const entries = settings.find(([name]) => name === group)?.[1] ?? [];
+  return entries.find(([name]) => name === key)?.[1]?.[1]?.[0];
+};
+
+// AddConnection saves a new profile on every start. Remove the previous ones
+// so that they don't pile up or get auto-activated with outdated settings.
+// The mode is checked because the AP and the upstream WiFi may share an SSID.
+export const deleteWifiConnections = async (id: string, mode: string): Promise<void> => {
+  for (const path of await listConnections()) {
+    try {
+      const connection = {
+        destination: nm,
+        path,
+        interface: 'org.freedesktop.NetworkManager.Settings.Connection'
+      };
+      const settings: any[] = await dbusInvoker({ ...connection, member: 'GetSettings' });
+
+      if (
+        getSetting(settings, 'connection', 'type') === '802-11-wireless' &&
+        getSetting(settings, 'connection', 'id') === id &&
+        (getSetting(settings, '802-11-wireless', 'mode') || 'infrastructure') === mode
+      ) {
+        console.log(`Deleting previous "${id}" profile (${mode})...`);
+        await dbusInvoker({ ...connection, member: 'Delete' });
+      }
+    } catch (error) {
+      console.log(`Could not clean up profile ${path}: ${error}`);
+    }
+  }
 };
 
 export const activateConnection = async (connection: string, path: string) => {
